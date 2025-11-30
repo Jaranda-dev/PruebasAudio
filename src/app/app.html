@@ -6,6 +6,7 @@
       <i class="fas fa-microphone"></i>
     </button>
     <span>{{ microphoneStatus() }}</span>
+    <button (click)="startStreamingCapture()" style="margin-left:12px">{{ isStreaming() ? 'Stop Stream' : 'Start Stream' }}</button>
     @if (recordedAudioUrl()) {
       <a [href]="recordedAudioUrl()" download="recording.wav" class="download-link">
         Download Last Recording

@@ -16,6 +16,8 @@ export class App implements OnInit {
   protected readonly title = signal('sandboxSen');
   microphoneStatus = signal('Click to record');
   recordedAudioUrl = signal<string | null>(null);
+  // Señal para saber si estamos transmitiendo (emisor)
+  isStreaming = signal(false);
   currentPosition = signal<string | null>(null);
   isCameraOn = signal(false);
   photoUrl = signal<string | null>(null);
@@ -43,6 +45,11 @@ export class App implements OnInit {
   private collectedChunks: ArrayBuffer[] = [];
   // Tiempo en el que se ha programado el último buffer (en audioContext.currentTime)
   private scheduledTime = 0;
+  // Streaming capture nodes
+  private streamingContext: AudioContext | null = null;
+  private streamingProcessor: ScriptProcessorNode | null = null;
+  private streamingSourceNode: MediaStreamAudioSourceNode | null = null;
+  private streamingStream: MediaStream | null = null;
   ngOnInit() {
     // Suscripción a mensajes de texto (existente)
     this.socketService.getMessage().subscribe((message: string) => {
@@ -122,6 +129,77 @@ export class App implements OnInit {
     }
   }
 
+  // Inicia/detiene el envío de audio PCM (streaming) cada ~bufferSize samples
+  async startStreamingCapture() {
+    if (this.isStreaming()) {
+      // stop
+      this.isStreaming.set(false);
+      try {
+        if (this.streamingProcessor) {
+          this.streamingProcessor.disconnect();
+          this.streamingProcessor.onaudioprocess = null;
+          this.streamingProcessor = null;
+        }
+        if (this.streamingSourceNode) {
+          try { this.streamingSourceNode.disconnect(); } catch (e) {}
+          this.streamingSourceNode = null;
+        }
+        if (this.streamingStream) {
+          this.streamingStream.getTracks().forEach(t => t.stop());
+          this.streamingStream = null;
+        }
+        if (this.streamingContext) {
+          try { this.streamingContext.close(); } catch (e) {}
+          this.streamingContext = null;
+        }
+      } catch (e) { console.warn('Error stopping streaming capture', e); }
+      return;
+    }
+
+    // start
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      this.streamingStream = stream;
+      const AudioCtx = (window as any).AudioContext || (window as any).webkitAudioContext;
+      this.streamingContext = new AudioCtx();
+      const ctx = this.streamingContext;
+      if (!ctx) {
+        console.error('AudioContext not available for streaming');
+        return;
+      }
+      const source = ctx.createMediaStreamSource(stream);
+      this.streamingSourceNode = source;
+
+      const bufferSize = 4096;
+      const processor = (ctx.createScriptProcessor as any)(bufferSize, 1, 1) as ScriptProcessorNode;
+      this.streamingProcessor = processor;
+
+      processor.onaudioprocess = (evt: AudioProcessingEvent) => {
+        try {
+          const input = evt.inputBuffer.getChannelData(0);
+          const copy = new Float32Array(input.length);
+          copy.set(input);
+          // Store for download (as ArrayBuffer)
+          this.collectedChunks.push(copy.buffer.slice(0));
+          // Send as raw Float32 PCM
+          try { this.socketService.sendAudioBuffer(copy.buffer); } catch (e) { console.error('Error sending PCM chunk', e); }
+        } catch (err) {
+          console.error('Error in onaudioprocess', err);
+        }
+      };
+
+      source.connect(processor);
+      // Do not connect processor to destination to avoid local playback echo
+      if (this.streamingContext) {
+        processor.connect(this.streamingContext.destination);
+      }
+      this.isStreaming.set(true);
+      console.log('[App] started streaming capture');
+    } catch (err) {
+      console.error('Error starting streaming capture', err);
+    }
+  }
+
   // Inicia/detiene la reproducción en streaming del audio que llega por socket
   startListening() {
     if (this.isListening()) {
@@ -131,112 +209,55 @@ export class App implements OnInit {
         this.audioSub.unsubscribe();
         this.audioSub = null;
       }
-      if (this.sourceBuffer) {
-        try {
-          // No hay API directa para remover SourceBuffer fácilmente, intentamos cerrar
-          if (this.mediaSource && this.mediaSource.readyState === 'open') {
-            try { this.mediaSource.endOfStream(); } catch (e) {}
-          }
-        } catch (e) {}
-        this.sourceBuffer = null;
-      }
-      if (this.mediaSource) {
-        try { URL.revokeObjectURL((this.streamAudio?.nativeElement as HTMLAudioElement).src); } catch (e) {}
-        this.mediaSource = null;
-      }
-      this.audioQueue = [];
+      this.scheduledTime = 0;
       return;
     }
 
-    // Empezar la escucha: usamos MediaSource para anexar segmentos webm/opus
+    // Empezar la escucha: usar WebAudio para reproducir PCM Float32 que llega por socket
     this.isListening.set(true);
     this.collectedChunks = [];
-    this.audioQueue = [];
+    this.scheduledTime = 0;
 
-    console.log('[App] startListening: creating MediaSource');
-    this.mediaSource = new MediaSource();
-    const audioEl = this.streamAudio?.nativeElement;
-    if (!audioEl) {
-      console.warn('Audio element not found for streaming');
+    const AudioCtx = (window as any).AudioContext || (window as any).webkitAudioContext;
+    if (!this.audioContext) {
+      this.audioContext = new AudioCtx();
+    } else if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume().catch(() => {});
+    }
+
+    // Small initial latency to schedule buffers
+    if (!this.audioContext) {
+      console.error('AudioContext not initialized for listening');
       return;
     }
-    audioEl.preload = 'auto';
-    audioEl.src = URL.createObjectURL(this.mediaSource);
-    // Intentar reproducir; si está bloqueado, el usuario inició con botón.
-    audioEl.play().catch(() => {});
+    this.scheduledTime = this.audioContext.currentTime + 0.1;
 
-    const mime = 'audio/webm; codecs="opus"';
-
-    const ensureAppend = (buf: Uint8Array) => {
-      console.log('[App] ensureAppend called, mediaSourceState=', this.mediaSource?.readyState, 'sourceBufferExists=', !!this.sourceBuffer, 'queueLen=', this.audioQueue.length, 'bufBytes=', buf.byteLength);
-      // If sourceBuffer exists and mediaSource is open, try to append or enqueue if updating
-      if (this.sourceBuffer && this.mediaSource && this.mediaSource.readyState === 'open') {
-        if (!this.sourceBuffer.updating) {
-          try {
-            this.sourceBuffer.appendBuffer(buf as unknown as BufferSource);
-            return;
-          } catch (e: any) {
-            console.error('appendBuffer failed, enqueueing', e);
-            // If the SourceBuffer was removed from the MediaSource, fall through to recreate flow
-            if (e && e.name && e.name.indexOf('InvalidStateError') >= 0) {
-              // will recreate below
-            } else {
-              this.audioQueue.push(buf);
-              return;
-            }
-          }
-        } else {
-          // currently updating, just enqueue
-          this.audioQueue.push(buf);
-          return;
-        }
-      }
-
-      // If we reach here, sourceBuffer isn't available or append failed because it was removed.
-      this.audioQueue.push(buf);
-      try {
-        // Recreate media source and source buffer to continue streaming
-        this.recreateMediaSource(this.streamAudio!.nativeElement, mime);
-      } catch (err) {
-        console.error('Failed to recreate media source', err);
-      }
-    };
-
-    this.mediaSource.addEventListener('sourceopen', () => {
-      try {
-        this.sourceBuffer = this.mediaSource!.addSourceBuffer(mime);
-      } catch (err) {
-        console.error('Could not create SourceBuffer with mime', mime, err);
-        this.isListening.set(false);
-        return;
-      }
-
-      this.sourceBuffer.addEventListener('updateend', () => {
-        console.log('[App] sourceBuffer updateend, queueLen=', this.audioQueue.length, 'updating=', this.sourceBuffer?.updating);
-        if (this.audioQueue.length > 0 && this.sourceBuffer && !this.sourceBuffer.updating) {
-          const next = this.audioQueue.shift()!;
-          try { this.sourceBuffer.appendBuffer(next as unknown as BufferSource); console.log('[App] appended queued buffer, remaining queue=', this.audioQueue.length); } catch (e) { console.error(e); }
-        }
-      });
-
-      // If there were queued buffers before sourceopen, flush one to start
-      if (this.audioQueue.length > 0 && this.sourceBuffer && !this.sourceBuffer.updating) {
-        const first = this.audioQueue.shift()!;
-        try { this.sourceBuffer.appendBuffer(first as unknown as BufferSource); } catch (e) { console.error(e); }
-      }
-    });
-
-    // Suscribimos al socket para recibir ArrayBuffer chunks
     this.audioSub = this.socketService.getAudio().subscribe((arrayBuffer: ArrayBuffer) => {
       try {
-        // Guardamos el chunk para poder crear un solo Blob más tarde
+        // The sender sends Float32 PCM frames
+        const float32 = new Float32Array(arrayBuffer);
+        // Save chunk for merged download
         this.collectedChunks.push(arrayBuffer.slice(0));
 
-        const uint8 = new Uint8Array(arrayBuffer);
-        console.log('[App] incoming chunk bytes=', uint8.byteLength);
-        ensureAppend(uint8);
+        if (!this.audioContext) return;
+        const actx = this.audioContext;
+        const buffer = actx.createBuffer(1, float32.length, actx.sampleRate);
+        buffer.getChannelData(0).set(float32);
+
+        const src = actx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(actx.destination);
+
+        // Ensure scheduledTime is in the future
+        if (this.scheduledTime < actx.currentTime) {
+          this.scheduledTime = actx.currentTime + 0.05;
+        }
+
+        src.start(this.scheduledTime);
+        this.scheduledTime += buffer.duration;
+        src.onended = () => { try { src.disconnect(); } catch (e) {} };
       } catch (err) {
-        console.error('Error handling incoming chunk', err);
+        console.error('Error playing PCM chunk', err);
       }
     });
   }
@@ -286,10 +307,60 @@ export class App implements OnInit {
   // Descargar todos los chunks recibidos como un solo archivo (webm)
   downloadMergedAudio() {
     if (!this.collectedChunks || this.collectedChunks.length === 0) return;
-    const blob = new Blob(this.collectedChunks, { type: 'audio/webm' });
-    const url = URL.createObjectURL(blob);
-    // Reutilizamos recordedAudioUrl para el enlace de descarga
-    this.recordedAudioUrl.set(url);
+    // Assuming collectedChunks are Float32 PCM ArrayBuffers, create WAV
+    try {
+      const wavBlob = this.mergeFloat32ToWav(this.collectedChunks, this.audioContext ? this.audioContext.sampleRate : 48000);
+      const url = URL.createObjectURL(wavBlob);
+      this.recordedAudioUrl.set(url);
+    } catch (e) {
+      console.error('Error creating WAV blob', e);
+    }
+  }
+
+  // Merge Float32 ArrayBuffers into a WAV Blob (mono)
+  private mergeFloat32ToWav(buffers: ArrayBuffer[], sampleRate: number) {
+    // Calculate total length
+    let totalSamples = 0;
+    const floatArrays: Float32Array[] = [];
+    for (const ab of buffers) {
+      const f = new Float32Array(ab);
+      floatArrays.push(f);
+      totalSamples += f.length;
+    }
+
+    const buffer = new ArrayBuffer(44 + totalSamples * 2); // 16-bit PCM
+    const view = new DataView(buffer);
+
+    /* RIFF identifier */ writeString(view, 0, 'RIFF');
+    /* file length */ view.setUint32(4, 36 + totalSamples * 2, true);
+    /* RIFF type */ writeString(view, 8, 'WAVE');
+    /* format chunk identifier */ writeString(view, 12, 'fmt ');
+    /* format chunk length */ view.setUint32(16, 16, true);
+    /* sample format (raw) */ view.setUint16(20, 1, true);
+    /* channel count */ view.setUint16(22, 1, true);
+    /* sample rate */ view.setUint32(24, sampleRate, true);
+    /* byte rate (sampleRate * blockAlign) */ view.setUint32(28, sampleRate * 2, true);
+    /* block align (channel count * bytes per sample) */ view.setUint16(32, 2, true);
+    /* bits per sample */ view.setUint16(34, 16, true);
+    /* data chunk identifier */ writeString(view, 36, 'data');
+    /* data chunk length */ view.setUint32(40, totalSamples * 2, true);
+
+    // Write PCM samples
+    let offset = 44;
+    for (const f of floatArrays) {
+      for (let i = 0; i < f.length; i++, offset += 2) {
+        const s = Math.max(-1, Math.min(1, f[i]));
+        view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+      }
+    }
+
+    return new Blob([view], { type: 'audio/wav' });
+
+    function writeString(dataview: DataView, offset: number, str: string) {
+      for (let i = 0; i < str.length; i++) {
+        dataview.setUint8(offset + i, str.charCodeAt(i));
+      }
+    }
   }
 
   startWatchingPosition() {
