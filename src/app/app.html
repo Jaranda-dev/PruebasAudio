@@ -118,6 +118,19 @@
 </div>
 
 <h2>Audio Recibido</h2>
+<div class="streaming-controls">
+  <button (click)="startListening()">{{ isListening() ? 'Stop Listening' : 'Start Listening' }}</button>
+  <span>{{ isListening() ? 'Listening (streaming)...' : 'Not listening' }}</span>
+  <div class="stream-player">
+    <audio #streamAudio controls autoplay></audio>
+  </div>
+</div>
+<div class="stream-download">
+  <button (click)="downloadMergedAudio()">Download Merged Audio</button>
+  @if (recordedAudioUrl()) {
+    <a [href]="recordedAudioUrl()" download="merged-audio.webm">Download link</a>
+  }
+</div>
 @if (receivedAudioUrl()) {
   <div>
     <p>Se ha recibido un nuevo audio:</p>
