@@ -1,0 +1,7 @@
+<div class="listen-panel">
+	<h2>Escuchar audio (stream)</h2>
+	<button (click)="toggleListening()">{{ isListening ? 'Stop Listening' : 'Start Listening' }}</button>
+	<p>Status: {{ isListening ? 'Listening' : 'Stopped' }}</p>
+	<button (click)="download()">Download Received WAV</button>
+	<a *ngIf="downloadUrl" [href]="downloadUrl" download="received.wav">Download link</a>
+</div>
